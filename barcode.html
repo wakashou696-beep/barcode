@@ -1,0 +1,361 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>バーコード照合アプリ</title>
+<script src="https://unpkg.com/@zxing/library@latest"></script>
+<style>
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    height: 100%;
+    font-family: sans-serif;
+    transition: background-color 0.2s;
+  }
+  #container {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding: 16px;
+    box-sizing: border-box;
+  }
+  #formatBar {
+    display: flex;
+    gap: 6px;
+    flex-wrap: wrap;
+    justify-content: center;
+    width: 100%;
+    max-width: 480px;
+    margin-bottom: 10px;
+  }
+  .fmtBtn {
+    flex: 1;
+    min-width: 70px;
+    padding: 8px 6px;
+    font-size: 13px;
+    background: #eee;
+    color: #333;
+    border: 1px solid #ccc;
+    border-radius: 6px;
+    cursor: pointer;
+  }
+  .fmtBtn.active {
+    background: #1a73e8;
+    border-color: #1a73e8;
+    color: #fff;
+  }
+  #videoWrap {
+    position: relative;
+    width: 100%;
+    max-width: 480px;
+  }
+  #video {
+    width: 100%;
+    height: 320px;
+    border: 4px solid #333;
+    border-radius: 8px;
+    background: #000;
+    display: block;
+  }
+  #overlay {
+    position: absolute;
+    top: 0;
+    left: 0;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+  }
+  #status {
+    font-size: 24px;
+    font-weight: bold;
+    margin: 16px 0;
+    text-align: center;
+  }
+  #baseValue, #currentValue {
+    font-size: 16px;
+    margin: 4px 0;
+    text-align: center;
+    word-break: break-all;
+  }
+  button#resetBtn {
+    font-size: 18px;
+    padding: 10px 20px;
+    margin: 8px;
+    border-radius: 6px;
+    border: none;
+    background: #1a73e8;
+    color: white;
+    cursor: pointer;
+  }
+  button#resetBtn:active {
+    background: #0d47a1;
+  }
+  .ok {
+    background-color: #d4f7d4 !important;
+  }
+  .ng {
+    background-color: #f7d4d4 !important;
+  }
+</style>
+</head>
+<body id="body">
+<div id="container">
+  <h2>バーコード照合アプリ</h2>
+
+  <div id="formatBar">
+    <button class="fmtBtn active" data-mode="all">全て</button>
+    <button class="fmtBtn" data-mode="jan">JANのみ</button>
+    <button class="fmtBtn" data-mode="code39">CODE39のみ</button>
+    <button class="fmtBtn" data-mode="qr">QRのみ</button>
+  </div>
+
+  <div id="videoWrap">
+    <video id="video"></video>
+    <canvas id="overlay"></canvas>
+  </div>
+
+  <div id="status">カメラ起動中...</div>
+  <div id="baseValue">基準値：未設定</div>
+  <div id="currentValue">読み取り値：-</div>
+  <div>
+    <button id="resetBtn">基準値をリセット</button>
+  </div>
+</div>
+
+<script>
+const { BrowserMultiFormatReader, DecodeHintType, BarcodeFormat } = ZXing;
+
+let codeReader = null;
+let baseValue = null;
+let lastValue = null;
+let lastReadTime = 0;
+let currentMode = 'all';
+
+const videoEl = document.getElementById('video');
+const overlay = document.getElementById('overlay');
+const overlayCtx = overlay.getContext('2d');
+const statusEl = document.getElementById('status');
+const baseValueEl = document.getElementById('baseValue');
+const currentValueEl = document.getElementById('currentValue');
+const bodyEl = document.getElementById('body');
+const resetBtn = document.getElementById('resetBtn');
+const fmtButtons = document.querySelectorAll('.fmtBtn');
+
+/* ===== 音生成（Web Audio API / ファイル不要） ===== */
+let audioCtx = null;
+function getAudioCtx() {
+  if (!audioCtx) {
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  }
+  return audioCtx;
+}
+function beep(freq, startTime, duration, type = 'sine', gainValue = 0.25) {
+  const ctx = getAudioCtx();
+  const osc = ctx.createOscillator();
+  const gain = ctx.createGain();
+  osc.type = type;
+  osc.frequency.value = freq;
+  gain.gain.setValueAtTime(gainValue, ctx.currentTime + startTime);
+  gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + startTime + duration);
+  osc.connect(gain);
+  gain.connect(ctx.destination);
+  osc.start(ctx.currentTime + startTime);
+  osc.stop(ctx.currentTime + startTime + duration);
+}
+function playSetSound() {
+  beep(880, 0, 0.12, 'sine', 0.2); // 基準値セット時：ポン
+}
+function playOkSound() {
+  beep(880, 0, 0.1, 'sine', 0.25);
+  beep(1320, 0.1, 0.15, 'sine', 0.25); // 一致：ピコン
+}
+function playNgSound() {
+  beep(220, 0, 0.15, 'square', 0.2);
+  beep(160, 0.15, 0.2, 'square', 0.2); // 不一致：ブー
+}
+function unlockAudio() {
+  const ctx = getAudioCtx();
+  if (ctx.state === 'suspended') ctx.resume();
+}
+document.body.addEventListener('click', unlockAudio, { once: true });
+document.body.addEventListener('touchstart', unlockAudio, { once: true });
+/* ===== ここまで音 ===== */
+
+// フォーマットのモード定義
+const FORMAT_SETS = {
+  all: [
+    BarcodeFormat.QR_CODE,
+    BarcodeFormat.CODE_128,
+    BarcodeFormat.CODE_39,
+    BarcodeFormat.EAN_13,
+    BarcodeFormat.EAN_8,
+    BarcodeFormat.UPC_A,
+    BarcodeFormat.UPC_E,
+    BarcodeFormat.ITF
+  ],
+  jan: [BarcodeFormat.EAN_13, BarcodeFormat.EAN_8],
+  code39: [BarcodeFormat.CODE_39],
+  qr: [BarcodeFormat.QR_CODE]
+};
+
+function buildHints(mode) {
+  const hints = new Map();
+  hints.set(DecodeHintType.POSSIBLE_FORMATS, FORMAT_SETS[mode]);
+  hints.set(DecodeHintType.TRY_HARDER, true);
+  return hints;
+}
+
+function resizeOverlay() {
+  overlay.width = videoEl.clientWidth;
+  overlay.height = videoEl.clientHeight;
+}
+function clearOverlay() {
+  overlayCtx.clearRect(0, 0, overlay.width, overlay.height);
+}
+
+// 検出位置に枠を描画
+function drawBoundingBox(points) {
+  if (!points || points.length === 0) return;
+  resizeOverlay();
+  clearOverlay();
+
+  const videoW = videoEl.videoWidth;
+  const videoH = videoEl.videoHeight;
+  const dispW = overlay.width;
+  const dispH = overlay.height;
+
+  const scale = Math.min(dispW / videoW, dispH / videoH);
+  const offsetX = (dispW - videoW * scale) / 2;
+  const offsetY = (dispH - videoH * scale) / 2;
+
+  const mapped = points.map(p => ({
+    x: p.getX() * scale + offsetX,
+    y: p.getY() * scale + offsetY
+  }));
+
+  let minX = Math.min(...mapped.map(p => p.x));
+  let maxX = Math.max(...mapped.map(p => p.x));
+  let minY = Math.min(...mapped.map(p => p.y));
+  let maxY = Math.max(...mapped.map(p => p.y));
+
+  const pad = 12;
+  minX -= pad; minY -= pad; maxX += pad; maxY += pad;
+
+  overlayCtx.strokeStyle = '#00c853';
+  overlayCtx.lineWidth = 3;
+  overlayCtx.strokeRect(minX, minY, maxX - minX, maxY - minY);
+
+  const cornerLen = 16;
+  overlayCtx.strokeStyle = '#ffffff';
+  overlayCtx.lineWidth = 4;
+  const corners = [
+    [minX, minY, minX + cornerLen, minY, minX, minY + cornerLen],
+    [maxX, minY, maxX - cornerLen, minY, maxX, minY + cornerLen],
+    [minX, maxY, minX + cornerLen, maxY, minX, maxY - cornerLen],
+    [maxX, maxY, maxX - cornerLen, maxY, maxX, maxY - cornerLen]
+  ];
+  corners.forEach(([cx, cy, hx, hy, vx, vy]) => {
+    overlayCtx.beginPath();
+    overlayCtx.moveTo(hx, hy);
+    overlayCtx.lineTo(cx, cy);
+    overlayCtx.lineTo(vx, vy);
+    overlayCtx.stroke();
+  });
+}
+
+function setResultUI(isMatch) {
+  if (isMatch) {
+    bodyEl.classList.remove('ng');
+    bodyEl.classList.add('ok');
+    statusEl.textContent = '一致 OK';
+    statusEl.style.color = '#1a7a1a';
+  } else {
+    bodyEl.classList.remove('ok');
+    bodyEl.classList.add('ng');
+    statusEl.textContent = '不一致 NG';
+    statusEl.style.color = '#c62828';
+  }
+}
+
+function resetBase() {
+  baseValue = null;
+  lastValue = null;
+  baseValueEl.textContent = '基準値：未設定';
+  currentValueEl.textContent = '読み取り値：-';
+  statusEl.textContent = '次の読み取りを基準にします';
+  statusEl.style.color = '#333';
+  bodyEl.classList.remove('ok', 'ng');
+  clearOverlay();
+}
+resetBtn.addEventListener('click', resetBase);
+
+function startScan(mode) {
+  if (codeReader) {
+    codeReader.reset();
+  }
+  resetBase();
+  statusEl.textContent = 'カメラ起動中...';
+  statusEl.style.color = '#333';
+
+  const hints = buildHints(mode);
+  codeReader = new BrowserMultiFormatReader(hints);
+
+  codeReader.decodeFromVideoDevice(null, 'video', (result, err) => {
+    if (result) {
+      const value = result.getText();
+      const now = Date.now();
+
+      if (value === lastValue && (now - lastReadTime) < 1500) {
+        return;
+      }
+      lastValue = value;
+      lastReadTime = now;
+
+      drawBoundingBox(result.getResultPoints());
+      currentValueEl.textContent = '読み取り値：' + value;
+
+      if (baseValue === null) {
+        // 1回目の読み取りを基準として記憶
+        baseValue = value;
+        baseValueEl.textContent = '基準値：' + baseValue;
+        statusEl.textContent = '基準値を設定しました';
+        statusEl.style.color = '#1a73e8';
+        bodyEl.classList.remove('ok', 'ng');
+        playSetSound();
+      } else {
+        if (value === baseValue) {
+          setResultUI(true);
+          playOkSound();
+        } else {
+          setResultUI(false);
+          playNgSound();
+        }
+      }
+    }
+  }).then(() => {
+    resizeOverlay();
+  }).catch(err => {
+    statusEl.textContent = 'カメラの起動に失敗しました: ' + err;
+    statusEl.style.color = '#c62828';
+  });
+}
+
+// フォーマット切替ボタン
+fmtButtons.forEach(btn => {
+  btn.addEventListener('click', () => {
+    const mode = btn.dataset.mode;
+    if (mode === currentMode) return;
+    currentMode = mode;
+    fmtButtons.forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
+    startScan(currentMode);
+  });
+});
+
+window.addEventListener('resize', resizeOverlay);
+startScan(currentMode);
+</script>
+</body>
+</html>
